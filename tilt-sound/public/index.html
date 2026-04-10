@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>8bit Cat =^._.^=</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{
+  background:#1a1a2e;color:#fff;
+  font-family:'Courier New',monospace;
+  overflow:hidden;height:100vh;height:100dvh;
+  touch-action:none;-webkit-user-select:none;user-select:none;
+  image-rendering:pixelated;
+}
+canvas{position:fixed;top:0;left:0;width:100%;height:100%}
+
+#overlay{
+  position:fixed;inset:0;z-index:100;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  background:#1a1a2e;transition:opacity 0.4s;
+}
+#overlay.hidden{opacity:0;pointer-events:none}
+#overlay h1{
+  font-size:2.2rem;letter-spacing:4px;margin-bottom:4px;
+  color:#5dfc5d;text-shadow:0 0 20px #5dfc5d;
+}
+#overlay .sub{font-size:0.9rem;color:#fc5d8a;margin-bottom:8px;letter-spacing:2px}
+#overlay p{font-size:0.75rem;color:#666;margin-bottom:28px;max-width:300px;text-align:center;line-height:1.5}
+#start-btn{
+  background:#5dfc5d;border:none;
+  color:#1a1a2e;font-size:1rem;font-weight:bold;font-family:inherit;
+  padding:14px 40px;cursor:pointer;letter-spacing:2px;
+  clip-path:polygon(8px 0,calc(100% - 8px) 0,100% 8px,100% calc(100% - 8px),calc(100% - 8px) 100%,8px 100%,0 calc(100% - 8px),0 8px);
+  transition:all 0.2s;
+}
+#start-btn:hover{background:#fc5d8a;color:#fff}
+
+#hud{position:fixed;top:12px;left:12px;z-index:20;font-size:0.65rem;color:#5dfc5d;opacity:0.6;line-height:1.8}
+#note-display{
+  position:fixed;bottom:20px;left:0;right:0;text-align:center;
+  font-size:1.4rem;letter-spacing:6px;z-index:20;
+  opacity:0;transition:opacity 0.3s;color:#5dfc5d;
+  text-shadow:0 0 10px #5dfc5d;
+}
+#note-display.on{opacity:0.7}
+#peers-display{
+  position:fixed;top:12px;right:12px;z-index:20;
+  font-size:0.65rem;display:flex;align-items:center;gap:6px;color:#fc5d8a;
+}
+.peer-dot{
+  width:6px;height:6px;
+  background:#fcfc5d;box-shadow:0 0 6px #fcfc5d;
+}
+#mobile-url{
+  position:fixed;bottom:8px;left:12px;z-index:20;
+  font-size:0.6rem;color:#5dfc5d;opacity:0.2;
+}
+#sensor-status{
+  position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:20;
+  font-size:0.6rem;opacity:0;transition:opacity 0.3s;
+  color:#fcfc5d;
+}
+#sensor-status.on{opacity:0.5}
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+
+<div id="overlay">
+  <h1>=^._.^=</h1>
+  <div class="sub">8BIT CAT TILT</div>
+  <p>기울이면 아르페지오가 변해요<br>뚜껑 각도 = 속도, 마우스 = 음 높이<br>모바일은 폰 기울기로!</p>
+  <button id="start-btn">PRESS START</button>
+</div>
+
+<div id="hud">
+  <div id="status">...</div>
+  <div id="device-info"></div>
+</div>
+<div id="note-display"></div>
+<div id="peers-display"></div>
+<div id="mobile-url"></div>
+<div id="sensor-status"></div>
+
+<script>
+(() => {
+'use strict';
+
+const IS_MOBILE = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const overlay = document.getElementById('overlay');
+const startBtn = document.getElementById('start-btn');
+const statusEl = document.getElementById('status');
+const deviceInfo = document.getElementById('device-info');
+const noteDisplay = document.getElementById('note-display');
+const peersDisplay = document.getElementById('peers-display');
+const mobileUrl = document.getElementById('mobile-url');
+const sensorStatus = document.getElementById('sensor-status');
+
+deviceInfo.textContent = IS_MOBILE ? 'MOBILE' : 'DESKTOP';
+
+let audioCtx, masterGain, analyser, analyserData;
+let chipCat = null;
+let peerSynths = new Map();
+const peerTilts = new Map();
+let ws = null, myId = null, started = false, sensorActive = false;
+const tilt = { x: 0, y: 0 };
+let smoothTilt = { x: 0, y: 0 };
+let orientBaseline = null; // stores initial device orientation as baseline
+let W, H;
+
+/* ── Pentatonic scale notes ── */
+const PENTA = [
+  65.41, 73.42, 82.41, 98.00, 110.00,     // C2-A2
+  130.81, 146.83, 164.81, 196.00, 220.00,  // C3-A3
+  261.63, 293.66, 329.63, 392.00, 440.00,  // C4-A4
+  523.25, 587.33, 659.25, 783.99, 880.00,  // C5-A5
+  1046.50, 1174.66, 1318.51, 1567.98, 1760.00 // C6-A6
+];
+const NOTE_NAMES = ['C','D','E','G','A'];
+
+/* ── Resize ── */
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+/* ── 8-Bit Cat Synth ── */
+class ChipCatSynth {
+  constructor(isPeer) {
+    this.isPeer = isPeer;
+    const vol = isPeer ? 0.08 : 0.18;
+
+    // Bass: square wave, low octave
+    this.bass = audioCtx.createOscillator();
+    this.bass.type = 'square';
+    this.bass.frequency.value = 131;
+    this.bassGain = audioCtx.createGain();
+    this.bassGain.gain.value = vol * 0.7;
+    this.bass.connect(this.bassGain);
+    this.bassGain.connect(masterGain);
+
+    // Arp: square wave, mid octave
+    this.arp = audioCtx.createOscillator();
+    this.arp.type = 'square';
+    this.arp.frequency.value = 262;
+    this.arpGain = audioCtx.createGain();
+    this.arpGain.gain.value = vol;
+    this.arp.connect(this.arpGain);
+    this.arpGain.connect(masterGain);
+
+    // Lead: triangle wave, high octave
+    this.lead = audioCtx.createOscillator();
+    this.lead.type = 'triangle';
+    this.lead.frequency.value = 523;
+    this.leadGain = audioCtx.createGain();
+    this.leadGain.gain.value = vol * 0.5;
+    this.lead.connect(this.leadGain);
+    this.leadGain.connect(masterGain);
+
+    // Noise channel for rhythm
+    this.noiseBuf = createNoiseBuffer();
+    this.noiseGain = audioCtx.createGain();
+    this.noiseGain.gain.value = 0;
+    this.noiseGain.connect(masterGain);
+    this.noiseSource = null;
+    this.noiseVol = vol * 0.3;
+
+    this.bass.start();
+    this.arp.start();
+    this.lead.start();
+
+    // Arpeggio state
+    this.arpIndex = 0;
+    this.arpPattern = [0, 2, 4, 7, 9]; // pentatonic intervals
+    this.arpRate = 200; // ms per step
+    this.lastArpTime = 0;
+    this.baseNoteIndex = 10; // C4
+    this.currentNote = '';
+    this.stepCount = 0;
+  }
+
+  update(t, now) {
+    const ax = t.x;
+    const ay = t.y;
+    const tm = audioCtx.currentTime;
+    const tiltMag = Math.sqrt(ax * ax + ay * ay);
+
+    // X axis → base note (transpose arpeggio)
+    // Map -1..1 to pentatonic note index range 5..19 (C3 to A5)
+    this.baseNoteIndex = Math.floor(5 + ((ax + 1) / 2) * 14);
+    this.baseNoteIndex = Math.max(5, Math.min(19, this.baseNoteIndex));
+
+    // Y axis → arpeggio speed
+    // More tilt = faster (excited cat), less tilt = slower (calm purr)
+    const speed = 0.3 + tiltMag;
+    this.arpRate = Math.max(60, Math.min(500, 400 / speed));
+
+    // Step arpeggio
+    if (now - this.lastArpTime > this.arpRate) {
+      this.lastArpTime = now;
+      this.stepArp(tm);
+    }
+
+    // Bass follows root, one octave below
+    const bassIdx = Math.max(0, this.baseNoteIndex - 5);
+    this.bass.frequency.setValueAtTime(PENTA[bassIdx], tm);
+
+    // Arp volume: louder with more tilt
+    const arpVol = this.isPeer ? 0.08 : 0.18;
+    this.arpGain.gain.setValueAtTime(arpVol * (0.5 + tiltMag * 0.5), tm);
+
+    // Lead: plays every 4th step, one octave above arp
+    const leadVol = this.isPeer ? 0.04 : 0.1;
+    this.leadGain.gain.setValueAtTime(
+      (this.stepCount % 4 === 0) ? leadVol : leadVol * 0.15, tm
+    );
+
+    // Noise burst on certain steps
+    if (this.stepCount % 3 === 0 && tiltMag > 0.2) {
+      this.triggerNoise(tm);
+    }
+
+    // Change arp pattern based on tilt magnitude
+    if (tiltMag < 0.2) {
+      this.arpPattern = [0, 4, 0, 4, 2]; // gentle purr: root + 3rd
+    } else if (tiltMag < 0.5) {
+      this.arpPattern = [0, 2, 4, 7, 4, 2]; // medium: ascending/descending
+    } else if (tiltMag < 0.8) {
+      this.arpPattern = [0, 2, 4, 7, 9, 12, 9, 7]; // excited: wide arp
+    } else {
+      this.arpPattern = [0, 4, 7, 12, 16, 12, 7, 4]; // meow! fast octave jumps
+    }
+
+    return { note: this.currentNote, speed: this.arpRate, mag: tiltMag };
+  }
+
+  stepArp(tm) {
+    this.arpIndex = (this.arpIndex + 1) % this.arpPattern.length;
+    this.stepCount++;
+
+    const interval = this.arpPattern[this.arpIndex];
+    // Convert pentatonic interval to actual note index
+    const noteIdx = Math.min(PENTA.length - 1, this.baseNoteIndex + Math.floor(interval / 2));
+    const freq = PENTA[noteIdx];
+
+    // Set arp frequency (instant, not ramped - 8bit style!)
+    this.arp.frequency.setValueAtTime(freq, tm);
+
+    // Lead follows, octave up
+    const leadIdx = Math.min(PENTA.length - 1, noteIdx + 5);
+    this.lead.frequency.setValueAtTime(PENTA[leadIdx], tm);
+
+    // Track current note name
+    this.currentNote = NOTE_NAMES[noteIdx % 5] + Math.floor(noteIdx / 5 + 2);
+  }
+
+  triggerNoise(tm) {
+    // Short noise burst (8bit percussion)
+    if (this.noiseSource) {
+      try { this.noiseSource.stop(); } catch(e) {}
+    }
+    this.noiseSource = audioCtx.createBufferSource();
+    this.noiseSource.buffer = this.noiseBuf;
+
+    const env = audioCtx.createGain();
+    env.gain.setValueAtTime(this.noiseVol, tm);
+    env.gain.exponentialRampToValueAtTime(0.001, tm + 0.06);
+
+    const hipass = audioCtx.createBiquadFilter();
+    hipass.type = 'highpass';
+    hipass.frequency.value = 3000;
+
+    this.noiseSource.connect(hipass);
+    hipass.connect(env);
+    env.connect(masterGain);
+    this.noiseSource.start(tm);
+    this.noiseSource.stop(tm + 0.06);
+  }
+
+  destroy() {
+    const tm = audioCtx.currentTime;
+    this.bassGain.gain.setTargetAtTime(0, tm, 0.05);
+    this.arpGain.gain.setTargetAtTime(0, tm, 0.05);
+    this.leadGain.gain.setTargetAtTime(0, tm, 0.05);
+    setTimeout(() => {
+      this.bass.stop(); this.arp.stop(); this.lead.stop();
+    }, 200);
+  }
+}
+
+function createNoiseBuffer() {
+  const size = audioCtx.sampleRate;
+  const buf = audioCtx.createBuffer(1, size, audioCtx.sampleRate);
+  const data = buf.getChannelData(0);
+  // 1-bit style noise (more 8-bit feel)
+  for (let i = 0; i < size; i++) data[i] = Math.random() > 0.5 ? 1 : -1;
+  return buf;
+}
+
+/* ── Input: DeviceOrientation (mobile) ── */
+async function setupOrientation() {
+  if (typeof DeviceOrientationEvent !== 'undefined' &&
+      typeof DeviceOrientationEvent.requestPermission === 'function') {
+    try {
+      const perm = await DeviceOrientationEvent.requestPermission();
+      if (perm !== 'granted') { statusEl.textContent = 'SENSOR DENIED'; return; }
+    } catch (e) { statusEl.textContent = 'NEED HTTPS'; return; }
+  }
+  window.addEventListener('deviceorientation', (e) => {
+    const beta = e.beta || 0;
+    const gamma = e.gamma || 0;
+    // First reading becomes the baseline (neutral position)
+    if (!orientBaseline) {
+      orientBaseline = { beta, gamma };
+    }
+    tilt.x = clamp((gamma - orientBaseline.gamma) / 45, -1, 1);
+    tilt.y = clamp((beta - orientBaseline.beta) / 45, -1, 1);
+    sendTilt();
+  });
+}
+
+/* ── Input: Mouse/Trackpad (desktop) ── */
+function setupMouse() {
+  window.addEventListener('mousemove', (e) => {
+    if (sensorActive) {
+      // When ALS active, mouse only controls X
+      tilt.x = (e.clientX / W) * 2 - 1;
+    } else {
+      tilt.x = (e.clientX / W) * 2 - 1;
+      tilt.y = (e.clientY / H) * 2 - 1;
+    }
+    sendTilt();
+  });
+}
+
+/* ── WebSocket ── */
+function connectWS() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${proto}//${location.host}`);
+  ws.onopen = () => { statusEl.textContent = 'ONLINE'; };
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    switch (msg.type) {
+      case 'welcome':
+        myId = msg.id;
+        statusEl.textContent = `P${msg.id} ONLINE`;
+        if (msg.localIP && !IS_MOBILE)
+          mobileUrl.textContent = `MOBILE: http://${msg.localIP}:${msg.port}`;
+        msg.peers.forEach(p => addPeer(p.id));
+        break;
+      case 'peer-joined': addPeer(msg.id); break;
+      case 'peer-left': removePeer(msg.id); break;
+      case 'tilt':
+        peerTilts.set(msg.from, { x: msg.x, y: msg.y });
+        break;
+      case 'als':
+        if (!IS_MOBILE) {
+          sensorActive = true;
+          sensorStatus.textContent = `LID:${msg.lux}lux ${msg.delta > 0 ? '+' : ''}${msg.delta}`;
+          sensorStatus.classList.add('on');
+          tilt.y = clamp(msg.y * 2.5, -1, 1);
+          sendTilt();
+        }
+        break;
+    }
+  };
+  ws.onclose = () => { statusEl.textContent = 'RECONNECT...'; setTimeout(connectWS, 2000); };
+  ws.onerror = () => {};
+}
+
+function sendTilt() {
+  if (ws && ws.readyState === 1)
+    ws.send(JSON.stringify({ type: 'tilt', x: tilt.x, y: tilt.y }));
+}
+
+function addPeer(id) {
+  if (started && !peerSynths.has(id)) peerSynths.set(id, new ChipCatSynth(true));
+  peerTilts.set(id, peerTilts.get(id) || { x: 0, y: 0 });
+  updatePeersUI();
+}
+
+function removePeer(id) {
+  const s = peerSynths.get(id);
+  if (s) { s.destroy(); peerSynths.delete(id); }
+  peerTilts.delete(id);
+  updatePeersUI();
+}
+
+function updatePeersUI() {
+  peersDisplay.innerHTML = '';
+  if (peerTilts.size > 0) {
+    peersDisplay.appendChild(document.createTextNode('P2 '));
+    peerTilts.forEach(() => {
+      const d = document.createElement('span');
+      d.className = 'peer-dot'; peersDisplay.appendChild(d);
+    });
+  }
+}
+
+/* ── Visualization ── */
+let particles = [];
+let catFrame = 0;
+let prevNote = '';
+
+function animate() {
+  requestAnimationFrame(animate);
+  if (!started) return;
+
+  const now = performance.now();
+  smoothTilt.x += (tilt.x - smoothTilt.x) * 0.15;
+  smoothTilt.y += (tilt.y - smoothTilt.y) * 0.15;
+
+  // Update synths
+  let info = { note: 'C4', speed: 200, mag: 0 };
+  if (chipCat) info = chipCat.update(smoothTilt, now);
+  peerTilts.forEach((pt, id) => {
+    const s = peerSynths.get(id);
+    if (s) s.update(pt, now);
+  });
+
+  ctx.clearRect(0, 0, W, H);
+
+  // Background: dark with scanlines
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fillRect(0, 0, W, H);
+
+  // Scanlines
+  ctx.fillStyle = 'rgba(0,0,0,0.1)';
+  for (let y = 0; y < H; y += 4) {
+    ctx.fillRect(0, y, W, 2);
+  }
+
+  // Grid that pulses with beat
+  const beatPulse = (now % info.speed) / info.speed;
+  const gridAlpha = 0.03 + beatPulse * 0.02;
+  ctx.strokeStyle = `rgba(93,252,93,${gridAlpha})`;
+  ctx.lineWidth = 1;
+  const gs = 40;
+  for (let x = 0; x < W; x += gs) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y < H; y += gs) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+  // Pixel cat face
+  const cx = W / 2 + smoothTilt.x * W * 0.2;
+  const cy = H / 2 + smoothTilt.y * H * 0.15;
+  const size = Math.min(W, H) * (IS_MOBILE ? 0.08 : 0.05);
+  drawPixelCat(cx, cy, size, info, now);
+
+  // Note particles
+  if (info.note !== prevNote) {
+    prevNote = info.note;
+    spawnParticle(cx, cy - size * 8, info.note);
+  }
+  drawParticles(now);
+
+  // Peer indicators
+  peerTilts.forEach((pt) => {
+    const px = W / 2 + pt.x * W * 0.3;
+    const py = H / 2 + pt.y * H * 0.3;
+    drawPixelDot(px, py, size * 0.5, '#fcfc5d');
+  });
+
+  // Waveform (8bit style - stepped)
+  if (analyser) {
+    analyser.getByteTimeDomainData(analyserData);
+    draw8bitWaveform(info);
+  }
+
+  // Note display
+  noteDisplay.textContent = `${info.note} ${'|'.repeat(Math.ceil(info.mag * 8))}`;
+}
+
+function drawPixelCat(cx, cy, pxSize, info, now) {
+  const s = pxSize;
+  const bounce = Math.sin(now / info.speed * Math.PI) * s * 0.3;
+  const y = cy + bounce;
+
+  // Glow behind cat
+  const mag = info.mag;
+  const glowColor = mag > 0.6 ? '#fc5d8a' : '#5dfc5d';
+  ctx.shadowColor = glowColor;
+  ctx.shadowBlur = 20 + mag * 30;
+
+  // Cat body (pixel art)
+  ctx.fillStyle = mag > 0.6 ? '#fc5d8a' : (mag > 0.3 ? '#fcfc5d' : '#5dfc5d');
+
+  // Ears
+  px(cx - s * 4, y - s * 5, s); px(cx - s * 3, y - s * 6, s);
+  px(cx + s * 3, y - s * 5, s); px(cx + s * 2, y - s * 6, s);
+
+  // Head
+  for (let i = -3; i <= 2; i++) px(cx + i * s, y - s * 4, s);
+  for (let i = -4; i <= 3; i++) {
+    px(cx + i * s, y - s * 3, s);
+    px(cx + i * s, y - s * 2, s);
+    px(cx + i * s, y - s * 1, s);
+  }
+  for (let i = -3; i <= 2; i++) px(cx + i * s, y, s);
+
+  ctx.shadowBlur = 0;
+
+  // Eyes (blink occasionally)
+  const blink = (Math.floor(now / 3000) % 8 === 0) && (now % 3000 < 150);
+  ctx.fillStyle = '#1a1a2e';
+  if (!blink) {
+    px(cx - s * 2, y - s * 3, s);
+    px(cx + s * 1, y - s * 3, s);
+    // Pupil shine
+    ctx.fillStyle = '#fff';
+    px(cx - s * 2, y - s * 3, s * 0.5);
+    px(cx + s * 1, y - s * 3, s * 0.5);
+  } else {
+    px(cx - s * 2, y - s * 3, s);
+    px(cx + s * 1, y - s * 3, s);
+  }
+
+  // Nose
+  ctx.fillStyle = '#fc5d8a';
+  px(cx - s * 0.5, y - s * 1.5, s * 0.8);
+
+  // Mouth (opens with tilt)
+  if (mag > 0.4) {
+    ctx.fillStyle = '#1a1a2e';
+    px(cx - s * 0.5, y - s * 0.5, s);
+    if (mag > 0.7) px(cx - s * 0.5, y + s * 0.2, s);
+  }
+
+  // Whiskers
+  ctx.strokeStyle = ctx.fillStyle = mag > 0.6 ? '#fc5d8a' : '#5dfc5d';
+  ctx.lineWidth = 1;
+  // Left
+  drawLine(cx - s * 4, y - s * 2, cx - s * 7, y - s * 3);
+  drawLine(cx - s * 4, y - s * 1, cx - s * 7, y - s * 1);
+  // Right
+  drawLine(cx + s * 3, y - s * 2, cx + s * 6, y - s * 3);
+  drawLine(cx + s * 3, y - s * 1, cx + s * 6, y - s * 1);
+}
+
+function px(x, y, size) {
+  ctx.fillRect(Math.round(x), Math.round(y), Math.ceil(size), Math.ceil(size));
+}
+
+function drawLine(x1, y1, x2, y2) {
+  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+}
+
+function drawPixelDot(x, y, s, color) {
+  ctx.fillStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 10;
+  px(x - s, y - s, s); px(x, y - s, s);
+  px(x - s, y, s); px(x, y, s);
+  ctx.shadowBlur = 0;
+}
+
+function spawnParticle(x, y, note) {
+  particles.push({
+    x: x + (Math.random() - 0.5) * 60,
+    y,
+    vy: -1 - Math.random(),
+    text: note,
+    born: performance.now(),
+    life: 1200
+  });
+  if (particles.length > 20) particles.shift();
+}
+
+function drawParticles(now) {
+  ctx.font = '10px "Courier New", monospace';
+  particles = particles.filter(p => {
+    const age = now - p.born;
+    if (age > p.life) return false;
+    const alpha = 1 - age / p.life;
+    p.y += p.vy;
+    ctx.fillStyle = `rgba(93,252,93,${alpha * 0.6})`;
+    ctx.fillText(p.text, p.x, p.y);
+    return true;
+  });
+}
+
+function draw8bitWaveform(info) {
+  const step = 4;
+  const baseY = H - 30;
+  const mag = info.mag;
+
+  const r = mag > 0.6 ? 252 : 93;
+  const g = mag > 0.6 ? 93 : 252;
+  const b = mag > 0.6 ? 138 : 93;
+
+  ctx.fillStyle = `rgba(${r},${g},${b},0.4)`;
+
+  // Stepped waveform (8-bit style)
+  for (let i = 0; i < analyserData.length; i += Math.floor(analyserData.length / (W / step))) {
+    const x = (i / analyserData.length) * W;
+    const v = (analyserData[i] / 128.0) - 1;
+    const h = Math.abs(v) * 20;
+    ctx.fillRect(Math.floor(x / step) * step, baseY - h, step - 1, h);
+  }
+}
+
+function clamp(v, min, max) { return Math.min(max, Math.max(min, v)); }
+
+/* ── Start ── */
+startBtn.addEventListener('click', async () => {
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = 0.35;
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 2048;
+  analyserData = new Uint8Array(analyser.frequencyBinCount);
+  masterGain.connect(analyser);
+  analyser.connect(audioCtx.destination);
+
+  chipCat = new ChipCatSynth(false);
+  peerTilts.forEach((_, id) => {
+    if (!peerSynths.has(id)) peerSynths.set(id, new ChipCatSynth(true));
+  });
+
+  if (IS_MOBILE) await setupOrientation();
+  else setupMouse();
+
+  overlay.classList.add('hidden');
+  noteDisplay.classList.add('on');
+  started = true;
+});
+
+/* ── Init ── */
+connectWS();
+animate();
+
+})();
+</script>
+</body>
+</html>

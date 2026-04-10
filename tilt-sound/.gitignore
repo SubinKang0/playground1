@@ -1,0 +1,7 @@
+node_modules/
+*.pem
+als-sensor
+sms-reader
+smc-sensor
+sensor
+.DS_Store
